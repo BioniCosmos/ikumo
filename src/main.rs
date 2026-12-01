@@ -96,6 +96,7 @@ async fn deploy(sites: &HashMap<String, Site>, names: Option<&Vec<String>>) -> a
         sites.values().collect()
     };
     for site in sites {
+        let work_dir = Path::new(&site.working_dir);
         let Some((host, path)) = site.target.split_once(':') else {
             bail!("bad target syntax: {}", site.target)
         };
@@ -115,23 +116,23 @@ async fn deploy(sites: &HashMap<String, Site>, names: Option<&Vec<String>>) -> a
                 let result = Command::new("bash")
                     .arg("-c")
                     .arg(command)
-                    .current_dir(&site.working_dir)
+                    .current_dir(work_dir)
                     .output()?;
                 ensure!(
                     result.status.success(),
                     "`{}`:`{}` error {}:\n=== stdout ===\n{}\n=== stderr ===\n{}",
-                    site.working_dir,
+                    work_dir.display(),
                     command,
                     result.status,
                     String::from_utf8_lossy(&result.stdout).trim(),
                     String::from_utf8_lossy(&result.stderr).trim(),
                 );
-                compress_dir(output, &name_ts)?
+                compress_dir(work_dir.join(output), &name_ts)?
             }
             SiteType::Static { files } => {
                 let files = files
                     .iter()
-                    .map(|file| Path::new(&site.working_dir).join(file))
+                    .map(|file| work_dir.join(file))
                     .collect::<Vec<_>>();
                 compress_files(&files, &name_ts)?
             }
