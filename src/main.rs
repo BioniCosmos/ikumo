@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     env, fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -22,9 +22,24 @@ use tokio::{io::AsyncWriteExt as _, main};
 #[derive(Debug, Deserialize)]
 struct Site {
     working_dir: String,
-    build_command: String,
-    build_output: String,
+    #[serde(flatten)]
+    site_type: SiteType,
     target: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SiteType {
+    Build {
+        #[serde(rename = "build_command")]
+        command: String,
+        #[serde(rename = "build_output")]
+        output: String,
+    },
+    Static {
+        #[serde(rename = "static_files")]
+        files: Vec<String>,
+    },
 }
 
 #[derive(Parser)]
@@ -80,33 +95,9 @@ async fn deploy(sites: &HashMap<String, Site>, names: Option<&Vec<String>>) -> a
         sites.values().collect()
     };
     for site in sites {
-        let output = Command::new("bash")
-            .arg("-c")
-            .arg(&site.build_command)
-            .current_dir(&site.working_dir)
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "`{}`:`{}` error {}:\n=== stdout ===\n{}\n=== stderr ===\n{}",
-            site.working_dir,
-            site.build_command,
-            output.status,
-            String::from_utf8_lossy(&output.stdout).trim(),
-            String::from_utf8_lossy(&output.stderr).trim(),
-        );
-
         let Some((host, path)) = site.target.split_once(':') else {
             bail!("bad target syntax: {}", site.target)
         };
-
-        let session = SSHSession::connect(
-            ssh_configs
-                .get(host)
-                .context("failed to find the host in SSH config")?,
-            &user,
-        )
-        .await?;
-
         let path = Path::new(path);
         let parent = path.parent().context("invalid path")?;
         let name = path
@@ -118,12 +109,41 @@ async fn deploy(sites: &HashMap<String, Site>, names: Option<&Vec<String>>) -> a
         let name_ts = format!("{name}_{ts}");
         let archive = format!("{name_ts}.tar.zst");
 
-        session
-            .copy(
-                parent.join(&archive),
-                &compress(&site.build_output, &name_ts)?,
-            )
-            .await?;
+        let artifact = match &site.site_type {
+            SiteType::Build { command, output } => {
+                let result = Command::new("bash")
+                    .arg("-c")
+                    .arg(command)
+                    .current_dir(&site.working_dir)
+                    .output()?;
+                ensure!(
+                    result.status.success(),
+                    "`{}`:`{}` error {}:\n=== stdout ===\n{}\n=== stderr ===\n{}",
+                    site.working_dir,
+                    command,
+                    result.status,
+                    String::from_utf8_lossy(&result.stdout).trim(),
+                    String::from_utf8_lossy(&result.stderr).trim(),
+                );
+                compress_dir(output, &name_ts)?
+            }
+            SiteType::Static { files } => {
+                let files = files
+                    .iter()
+                    .map(|file| Path::new(&site.working_dir).join(file))
+                    .collect::<Vec<_>>();
+                compress_files(&files, &name_ts)?
+            }
+        };
+
+        let session = SSHSession::connect(
+            ssh_configs
+                .get(host)
+                .context("failed to find the host in SSH config")?,
+            &user,
+        )
+        .await?;
+        session.copy(parent.join(&archive), &artifact).await?;
         session
             .execute(&format!(
                 r#"bash -c '
@@ -344,11 +364,22 @@ impl Handler for SSHHandler {
     }
 }
 
-fn compress<P: AsRef<Path>>(path: P, dir_name: &str) -> anyhow::Result<Vec<u8>> {
+fn compress_dir<P: AsRef<Path>>(path: P, dir_name: &str) -> anyhow::Result<Vec<u8>> {
     let mut archive = Builder::new(vec![]);
     archive.mode(HeaderMode::Deterministic);
     archive.follow_symlinks(false);
     archive.append_dir_all(dir_name, &path)?;
+    zstd::encode_all(archive.into_inner()?.as_slice(), 0).map_err(anyhow::Error::new)
+}
+
+fn compress_files(files: &[PathBuf], dir_name: impl AsRef<Path>) -> anyhow::Result<Vec<u8>> {
+    let mut archive = Builder::new(vec![]);
+    archive.mode(HeaderMode::Deterministic);
+    archive.follow_symlinks(false);
+    let dir = dir_name.as_ref();
+    for file in files {
+        archive.append_path_with_name(file, dir.join(file.file_name().unwrap()))?;
+    }
     zstd::encode_all(archive.into_inner()?.as_slice(), 0).map_err(anyhow::Error::new)
 }
 
