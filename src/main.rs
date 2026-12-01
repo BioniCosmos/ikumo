@@ -20,6 +20,7 @@ use tar::{Builder, HeaderMode};
 use tokio::{io::AsyncWriteExt as _, main};
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 struct Site {
     working_dir: String,
     #[serde(flatten)]
@@ -31,13 +32,13 @@ struct Site {
 #[serde(untagged)]
 enum SiteType {
     Build {
-        #[serde(rename = "build_command")]
+        #[serde(rename = "build-command")]
         command: String,
-        #[serde(rename = "build_output")]
+        #[serde(rename = "build-output")]
         output: String,
     },
     Static {
-        #[serde(rename = "static_files")]
+        #[serde(rename = "static-files")]
         files: Vec<String>,
     },
 }
